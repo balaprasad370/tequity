@@ -51,6 +51,8 @@ flowchart LR
 |---|---|---|
 | `POST /webhooks/salesforce` | Salesforce | Signed JSON event. `200` = stored (or already seen). `401` bad signature. `400` bad payload. `5xx` = please retry. |
 | `PATCH /records/{id}` and `POST /records` | Portal user | Changed fields only, plus `baseVersion`. `409` on a same-field clash. |
+| `GET /records/{id}` | Portal user | Current values plus last edit (`updated_by`, `updated_at`). |
+| `GET /records/{id}/history` | Portal user | Versions newest first by `changed_at`, paged: who, when, source, field, old, new, applied. |
 | Salesforce record API | Sync worker | Create (upsert) and update. Query by last-modified for catch-up (A3). |
 
 **One codebase, two processes.** The API service and the sync worker deploy separately, so a slow or dead Salesforce never blocks users or webhooks. The only thing that crosses between them is **rows in Postgres** (the outbox).
@@ -76,29 +78,52 @@ erDiagram
   CUSTOMER ||--o{ CONTACT : has
   CUSTOMER ||--o{ FIELD_STATE : "per field"
   CONTACT  ||--o{ FIELD_STATE : "per field"
-  CUSTOMER ||--o{ FIELD_HISTORY : logs
-  CONTACT  ||--o{ FIELD_HISTORY : logs
+  CUSTOMER ||--o{ RECORD_VERSION : "versions"
+  CONTACT  ||--o{ RECORD_VERSION : "versions"
+  RECORD_VERSION ||--|{ FIELD_HISTORY : contains
   CUSTOMER ||--o{ OUTBOX : "pending push"
   CONTACT  ||--o{ OUTBOX : "pending push"
 ```
 
 | Table | Key columns | Purpose |
 |---|---|---|
-| `customer` | `id` uuid PK, `sf_id` unique null, `name`, `status`, `owner`, `version` | Current values. |
-| `contact` | `id` uuid PK, `sf_id` unique null, `customer_id` FK, `full_name`, `phone`, `email`, `city`, `owner`, `version` | Current values. |
+| `customer` | `id` uuid PK, `sf_id` unique null, `name`, `status`, `owner`, `version`, `created_at`, `created_by`, `updated_at`, `updated_by` | Current values and last edit. |
+| `contact` | `id` uuid PK, `sf_id` unique null, `customer_id` FK, `full_name`, `phone`, `email`, `city`, `owner`, `version`, `created_at`, `created_by`, `updated_at`, `updated_by` | Current values and last edit. |
 | `field_state` | PK (`record_id`, `field`); `changed_at`, `changed_by`, `source`, `record_version`, `sf_value`, `sf_seen_at` | Why the current value won, and what we believe Salesforce holds. |
-| `field_history` | `id`, `record_id`, `field`, `old_value`, `new_value`, `changed_by`, `changed_at`, `received_at`, `source`, `applied` | Append only. Losing edits are stored too (`applied = false`). |
+| `record_version` | `id` PK, `record_id`, `version_no`, `source`, `changed_by`, `changed_at`, `received_at`, `event_id` null; unique (`record_id`, `version_no`) | One row per change: who, when, from where. Append only. |
+| `field_history` | `id`, `version_id` FK, `field`, `previous_value`, `new_value`, `applied` | What that change did to each field. Append only. Losing edits are stored too (`applied = false`). |
 | `webhook_inbox` | `event_id` PK, `payload`, `received_at`, `result` | Duplicate detection and audit. |
 | `outbox` | `id`, `record_id`, `fields[]`, `status`, `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, `sent_at` | Pending and sent calls to Salesforce. |
 | `send_lease` | `record_id` PK, `token`, `locked_until` | At most one call in flight per record. |
 | `sync_state` | `key`, `value` | Circuit breaker state, catch-up watermark and cursor. |
 
 - `source` is `salesforce`, `portal` or `reconcile`. `status` is `pending`, `in_flight`, `done` or `dead`.
-- `record_id` is our uuid. `field_state`, `field_history` and `outbox` point at either record table, so they also carry `object_type`.
+- `record_id` is our uuid. `field_state`, `record_version` and `outbox` point at either record table, so they also carry `object_type`.
 - Our uuid exists before Salesforce knows the record; `sf_id` is filled in later.
 - A contact can arrive before its customer. Create a placeholder customer holding only `sf_id`, and fill it when its event arrives. For this reason non-key columns are nullable.
 - `outbox` stores **which fields** to send, not the values. The worker reads current values at send time, so a retry never sends a stale value.
-- Index `outbox (status, next_attempt_at)` and `field_history (record_id, changed_at)`.
+- Index `outbox (status, next_attempt_at)` and `record_version (record_id, changed_at)` and `field_history (version_id)`.
+
+### 4.1 Version history
+
+Every accepted change creates **one version** of the record, written in the same transaction as the change.
+
+| version_no | changed_at | changed_by | source | field | previous | new | applied |
+|---|---|---|---|---|---|---|---|
+| 1 | 10:00 | sales.user | salesforce | phone | (none) | A | yes |
+| 2 | 11:00 | finance.user | portal | city | (none) | Noida | yes |
+| 3 | 11:05 | sales.user | salesforce | phone | A | B | yes |
+| 4 | 10:30 (arrived late) | sales.user | salesforce | phone | B | C | no |
+
+- `version_no` counts up in the order **we recorded** changes, assigned while the record is locked. It never changes.
+- `changed_at` is when the edit **happened**. Show timelines ordered by `changed_at`.
+- `previous_value` is the current value at the moment we recorded the change. For a late edit it is not what that user saw.
+- **Last edit** of a contact is `updated_at` / `updated_by`: the newest `changed_at` among applied changes. A late older change never moves it backwards.
+- **Who added it:** `created_by` / `created_at` come from the earliest change we know. If an earlier one arrives late, they move back to it.
+- Create versions: a webhook create, a portal create, a webhook or portal update, and a catch-up change (`source = reconcile`, actor and time approximate).
+- Do not create versions: duplicates, echoes, our own pushes and retries, rejected (`409`) saves.
+- History is never updated or deleted. The application's database role gets only `INSERT` and `SELECT` on both history tables.
+- Value of a field at time T: the history row for that field with the highest ordering key (section 7.2) up to T.
 
 ## 5. Inbound: webhook to database
 
@@ -115,7 +140,7 @@ If the database fails, the transaction rolls back (inbox row included) and we re
 
 ## 6. Outbound: portal edit to Salesforce
 
-**Save (API service), one transaction:** lock the record; check for a clash (section 7); update the record, `field_state` and `field_history`; insert an `outbox` row. If any step fails, nothing is saved and the user sees an error.
+**Save (API service), one transaction:** lock the record; check for a clash (section 7); update the record, `field_state`, `record_version` and `field_history`; insert an `outbox` row. If any step fails, nothing is saved and the user sees an error.
 
 **Send (sync worker):**
 
@@ -139,7 +164,7 @@ Delivery is **at least once**. Repeating an update with the same values is harml
 ```text
 for each field in the incoming change:
     wins = (changed_at, source_rank) > (state.changed_at, state.source_rank)
-    write field_history(applied = wins)           # always
+    write field_history(applied = wins)           # always, under this change's record_version
     if wins: update current value and field_state
     if source is salesforce and changed_at > state.sf_seen_at:
         state.sf_value, state.sf_seen_at = value, changed_at
@@ -345,10 +370,10 @@ Finish each step, pass its checks, then commit. One step is at least one commit;
 
 | Step | Build | Done when | Commit message |
 |---|---|---|---|
-| 1 | Migrations for section 4 | Fresh database migrates with one command | `Add schema for records, field state, history, inbox, outbox` |
+| 1 | Migrations for section 4, including history permissions | Fresh database migrates with one command | `Add schema for records, versions, history, inbox, outbox` |
 | 2 | Merge rule (section 7) | Unit tests: newer wins, older is kept in history, different fields both survive, tie goes to Salesforce | `Add per-field last-writer-wins merge` |
 | 3 | Webhook endpoint (section 5) | Bad signature is `401`; duplicate changes nothing; older event cannot overwrite; contact before customer works; concurrent copies of one event apply once | `Accept signed webhooks idempotently` |
-| 4 | Portal save (section 6) | Record and outbox row commit or roll back together; of two simultaneous same-field saves, one gets `409` | `Save portal edits with a transactional outbox` |
+| 4 | Portal save (section 6) | Record, version and outbox row commit or roll back together; history endpoint shows who changed what and when; of two simultaneous same-field saves, one gets `409` | `Save portal edits with a transactional outbox` |
 | 5 | Sync worker (section 6) | Create gets an `sf_id`; a retried create makes one record; two workers never send one record at once; an edit during a call is sent afterwards | `Send outbox rows to Salesforce` |
 | 6 | Loop and repair rules (sections 7, 9) | Echo creates no outbox row; late sales edit is pushed back once | `Suppress echoes and repair overwritten values` |
 | 7 | Retries, backoff, limiter, breaker (10.1 to 10.4) | Calls never exceed the configured cap; fake CRM down opens the breaker and no row goes `dead`; bringing it up closes the breaker with no manual step; restart keeps rows and breaker state | `Handle failures, rate limit and outages` |
