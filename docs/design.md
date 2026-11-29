@@ -120,7 +120,7 @@ Every accepted change creates **one version** of the record, written in the same
 - `previous_value` is the current value at the moment we recorded the change. For a late edit it is not what that user saw.
 - **Last edit** of a contact is `updated_at` / `updated_by`: the newest `changed_at` among applied changes. A late older change never moves it backwards.
 - **Who added it:** `created_by` / `created_at` come from the earliest change we know. If an earlier one arrives late, they move back to it.
-- Create versions: a webhook create, a portal create, a webhook or portal update, and a catch-up change (`source = reconcile`, actor and time approximate).
+- These make a version: a webhook create, a portal create, a webhook or portal update, and a catch-up change (`source = reconcile`, actor and time approximate).
 - Do not create versions: duplicates, echoes, our own pushes and retries, rejected (`409`) saves.
 - History is never updated or deleted. The application's database role gets only `INSERT` and `SELECT` on both history tables.
 - Value of a field at time T: the history row for that field with the highest ordering key (section 7.2) up to T.
@@ -159,7 +159,7 @@ Delivery is **at least once**. Repeating an update with the same values is harml
 
 - Webhook: `changed_at` = `occurredAt`.
 - Portal save: `changed_at` = our server time (A4).
-- Exact tie across sides: Salesforce wins. Tie within one side: the higher `event_id` wins. Both choices are arbitrary but always the same.
+- Exact tie across sides: Salesforce wins. Tie within one side: the higher `event_id` wins. Both choices are arbitrary but always the same. `reconcile` ranks as Salesforce. Portal saves cannot tie each other (7.2).
 
 ```text
 for each field in the incoming change:
