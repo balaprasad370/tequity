@@ -89,7 +89,8 @@ erDiagram
 | `field_history` | `id`, `record_id`, `field`, `old_value`, `new_value`, `changed_by`, `changed_at`, `received_at`, `source`, `applied` | Append only. Losing edits are stored too (`applied = false`). |
 | `webhook_inbox` | `event_id` PK, `payload`, `received_at`, `result` | Duplicate detection and audit. |
 | `outbox` | `id`, `record_id`, `fields[]`, `status`, `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, `sent_at` | Pending and sent calls to Salesforce. |
-| `sync_state` | `key`, `value` | Circuit breaker state and catch-up watermark. |
+| `send_lease` | `record_id` PK, `token`, `locked_until` | At most one call in flight per record. |
+| `sync_state` | `key`, `value` | Circuit breaker state, catch-up watermark and cursor. |
 
 - `source` is `salesforce`, `portal` or `reconcile`. `status` is `pending`, `in_flight`, `done` or `dead`.
 - `record_id` is our uuid. `field_state`, `field_history` and `outbox` point at either record table, so they also carry `object_type`.
@@ -117,12 +118,12 @@ If the database fails, the transaction rolls back (inbox row included) and we re
 
 **Send (sync worker):**
 
-1. Every second, claim due rows with `FOR UPDATE SKIP LOCKED`, set `in_flight` and `locked_until = now() + 60s`. A crashed worker's rows become claimable again after the lease.
-2. Only one call per record is in flight. Merge that record's pending rows into one call.
+1. Every second, pick records whose pending rows are **all** due (`next_attempt_at <= now()`), oldest first.
+2. Take the record's lease and mark its pending rows `in_flight` (section 7.1). Merge them into one call.
 3. Read current values. Send only fields where current value differs from `sf_value`. If none differ, mark `done` without calling.
 4. A contact waits until its customer has an `sf_id`.
-5. Call with a 10 s timeout. Creates use upsert on `Portal_Id__c` (A9).
-6. On success, in one transaction with the record locked: set `sf_value` to what was sent and `sf_seen_at = now()`, save `sf_id`, mark `done`. If the value changed while the call was in flight, add a new outbox row.
+5. Commit the claim, then call with a 10 s timeout. No database transaction stays open during the call. Creates use upsert on `Portal_Id__c` (A9).
+6. On success, in one transaction with the record locked: set `sf_value` to what was sent and `sf_seen_at = now()`, save `sf_id`, mark `done`. If the value changed while the call was in flight, add a new outbox row. Release the lease.
 
 Delivery is **at least once**. Repeating an update with the same values is harmless, and upsert makes a repeated create harmless.
 
@@ -149,6 +150,43 @@ Because only the changed fields are touched, edits to different fields both surv
 
 **Repair rule (keeps both sides equal).** After applying a human Salesforce edit, if `current value != sf_value`, add an outbox row. Example: finance edits city at 10:00, sales edits it at 10:01, our push lands at 10:02, and the 10:01 webhook arrives at 10:03. The sales value wins here (newer), but Salesforce now holds the older finance value, so we push the winner back.
 
+### 7.1 Concurrency
+
+**Rule:** every write to a record, from any path, locks that record's row first. No lock is held across a network call.
+
+| Race | Protection |
+|---|---|
+| Webhook and portal save on one record | `SELECT ... FOR NO KEY UPDATE` on the record, then read `field_state`. The second waits and sees the first's result. `READ COMMITTED` is enough. |
+| Same `eventId` delivered twice at once | The inbox primary key makes the second insert wait. It does nothing if the first commits, and proceeds if the first rolls back. |
+| Two events create the same record | `INSERT ... ON CONFLICT (sf_id) DO NOTHING`, then select with the lock. Same for placeholder customers. |
+| Two portal users, same field | `baseVersion` check made **after** the lock is held; the second gets `409`. |
+| Two workers pick the same record | `send_lease` primary key on `record_id`. |
+| Newer edit while a call is in flight | It gets its own outbox row, which waits for the lease. Success handling compares current value with the sent value. |
+| Webhook lands while a call is in flight | Applied normally. After the call, current differs from what we sent, so the current value is sent again. |
+| Worker stalls and its lease expires | Each lease has a random `token`. Only the holder of the current token may record a result. |
+| Catch-up and sender on one record | Catch-up skips leased records and does not move the watermark past a skipped one. |
+
+**Claiming a record:**
+
+```sql
+INSERT INTO send_lease (record_id, token, locked_until)
+VALUES ($1, $2, now() + interval '60 seconds')
+ON CONFLICT (record_id) DO UPDATE
+  SET token = EXCLUDED.token, locked_until = EXCLUDED.locked_until
+  WHERE send_lease.locked_until < now()
+RETURNING token;  -- no row: someone else holds it
+```
+
+Release deletes the row `WHERE record_id = $1 AND token = $2`. When taking over an expired lease, claim that record's `in_flight` rows too.
+
+**One active worker.** The worker holds a Postgres advisory lock; a standby waits for it. If the worker loses that database connection, it stops sending at once. A new leader waits 15 s (longer than the call timeout) before its first call.
+
+**Parallel sends.** Up to 40 calls in flight (80 calls/s x 0.5 s assumed latency). Claim only as many records as there are free slots, so leases do not expire while waiting.
+
+**Database safety.** `lock_timeout` 3 s, `statement_timeout` 5 s. Retry a transaction up to 3 times on deadlock or serialization errors. A transaction updates one record; a parent placeholder is inserted before the child is locked.
+
+**Ambiguous timeout.** A timed-out call may still be applied by Salesforce, possibly after a newer one. Catch-up detects this: if the last modifier is our integration user and the value is one we sent earlier, it is not a sales edit. Record it as `sf_value` and send the current value again.
+
 ## 8. Duplicates and out-of-order webhooks
 
 **Duplicate:** same `eventId` hits the inbox primary key. Return `200`, change nothing.
@@ -170,7 +208,7 @@ Because only the changed fields are touched, edits to different fields both surv
 
 Rule 2 also covers Salesforce reformatting a value (for example a phone number): the echo differs from our value, but cannot trigger another push. Log these mismatches.
 
-An echo never creates a record. A new record's echo is matched by `Portal_Id__c`, which we add to the webhook payload as `externalId`. If it cannot be matched, it is ignored.
+An echo never creates a record. (Catch-up may queue a repair for our own late write, see 7.1; that comes from a query, not from a webhook.) A new record's echo is matched by `Portal_Id__c`, which we add to the webhook payload as `externalId`. If it cannot be matched, it is ignored.
 
 ## 10. Failures and the 6-hour outage
 
