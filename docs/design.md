@@ -1,6 +1,6 @@
 # Two-way sync: Tequity portal and Salesforce
 
-Status: draft v3. Audience: the engineer building this. The source brief is `Round1-Problem Statement.html`.
+Status: draft v4. Audience: the engineer building this. The source brief is `Round1-Problem Statement.html`.
 
 ## The problem
 
@@ -34,6 +34,9 @@ Fields in scope: customer `name`, `status`, `owner`; contact `full_name`, `phone
 | A10 | What does the second portal user see on a same-field clash? | Their save is rejected and the newer value shown. Only accepted values go to Salesforce. | Silent last-write-wins: simpler, but the user never learns they overwrote someone. |
 | A11 | How do `owner` users map between systems? | A static mapping table. | An unmapped owner blocks that record's sync; we would need user sync. |
 | A12 | Is there a daily API limit besides 100/s? | None that a 216,000-call drain would hit. | The drain stalls until the allowance resets; we would need batch APIs. |
+| A13 | What is already in place? | Existing records are loaded and matched on both sides; login, permissions, credential storage, log masking and data retention are handled. | Each becomes extra work before go-live. |
+| A14 | How is traffic spread over a day? | 2 h at 20/s, 8 h at 5/s, 14 h at 1/s (section 2.1). | Recompute capacity and storage. |
+| A15 | How long does applying one webhook take? | 20 ms of database time. Not measured. | At 200 ms the pool handles only 50/s and we need the queue. |
 
 ## 2. Systems and boundaries
 
@@ -58,6 +61,73 @@ flowchart LR
 **One codebase, two processes.** The API service and the sync worker deploy separately, so a slow or dead Salesforce never blocks users or webhooks. The only thing that crosses between them is **rows in Postgres** (the outbox).
 
 **The outbox is a table in the same Postgres, not a separate database.** The edit and the "send this to Salesforce" row must commit in one transaction. With two databases, a crash between the two writes loses the call or sends a change that never happened.
+
+### 2.1 Traffic, capacity and the queue decision
+
+All inputs here are assumptions (A1, A14, A15). Measure them before relying on the result.
+
+**Daily edits**
+
+```text
+2 h  x 3,600 x 20/s   = 144,000
+8 h  x 3,600 x  5/s   = 144,000
+14 h x 3,600 x  1/s   =  50,400
+total                 = 338,400 edits/day   (ceiling at 20/s all day: 1,728,000)
+```
+
+**Peak load on our side**
+
+| Source | Rate |
+|---|---|
+| Webhooks from sales edits | 10/s |
+| Webhooks echoing our own writes | up to 10/s |
+| Portal saves | 10/s |
+| Worker sends | 10/s normally, 80/s while draining |
+
+Echoes double the inbound webhooks: **20/s**, not 10/s.
+
+**Capacity**
+
+```text
+one API instance, 10 database connections, 20 ms each = 10 / 0.020 = 500 webhooks/s
+peak need                                             = 20/s      = 4% of that
+bulk edit burst, assumed 200/s                        = 40% of that
+```
+
+**Servers to start with:** 2 API instances (for availability), 1 active worker and 1 standby, 1 Postgres primary with a standby (assume 4 vCPU, 16 GB). Keep total connections under the database limit.
+
+**Storage:** at an assumed 2 KB per change including indexes, 338,400 x 2 KB = about 0.7 GB/day, 250 GB/year.
+
+**Decision: no queue in version 1.** The webhook updates the database directly. Peak load is far below capacity, and a direct write means `200` really means applied.
+
+**Add a queue when any of these is true in a load test or production:**
+
+- inbound webhooks stay above 250/s (half of one instance's capacity);
+- webhook response time p99 is above 2 s, or requests wait for a database connection;
+- Salesforce times out or retries because we answer too slowly;
+- we must accept webhooks while the database is down.
+
+**What changes then**
+
+```mermaid
+flowchart LR
+  SF[(Salesforce)] --> EP[Webhook endpoint: verify, enqueue, 200]
+  EP --> Q[[Queue]]
+  Q --> C[Consumers]
+  C --> DB[(Postgres)]
+```
+
+| Topic | Rule |
+|---|---|
+| Which queue | First choice: `webhook_inbox` as the queue (add `status`, `attempts`; consumers claim with `SKIP LOCKED`). No new system. Use a broker only if we must accept webhooks while Postgres is down. |
+| Acknowledge | `200` only after the event is durably stored. It now means "received", not "applied". |
+| Consumers | Same transaction as section 5. Mark the event processed in that transaction. |
+| Order | Not required: section 7 orders by edit time, so consumers can run in parallel. |
+| Duplicates | Still dropped by `event_id`. |
+| Failures | Backoff as in 10.2; after 10 attempts move to dead and alert. |
+| Watch | Age of the oldest unprocessed event: alert above 30 s. |
+
+Portal saves stay direct in both versions, because the user needs the result at once. Outbound calls already go through a queue: the outbox.
 
 ## 3. Subproblems, in build order
 
@@ -136,7 +206,7 @@ Every accepted change creates **one version** of the record, written in the same
    4. If a field now differs from `sf_value`, add an outbox row (section 7, repair).
 4. Commit, then return `200`.
 
-If the database fails, the transaction rolls back (inbox row included) and we return `5xx`, so a retry is processed normally. At 10 events/s, doing this inside the request is enough; no message queue is needed.
+If the database fails, the transaction rolls back (inbox row included) and we return `5xx`, so a retry is processed normally. At a peak of 20 events/s, doing this inside the request is enough; section 2.1 says when to add a queue.
 
 ## 6. Outbound: portal edit to Salesforce
 
@@ -354,7 +424,7 @@ detection          = up to about 30 s + 2 x 10 s       = about 50 s
 catch-up queries   = 216,000 changed records / 2,000   = 108 calls
 ```
 
-Merging edits per record only shortens the drain. The 108 query calls are small against the rate limit; the time to apply 216,000 changed records is not estimated here and should be measured. Detection adds under a minute. Without a query API (A3), reading all records one by one takes 5,000,000 / 80 = 62,500 s = 17.4 hours.
+Merging edits per record only shortens the drain. The 108 query calls are small against the rate limit; applying 216,000 changed records takes about 216,000 / 500 = 432 s = 7.2 min with 10 parallel transactions (A15), longer while sharing the database with live traffic. With detection (0.8 min) and the drain (52.6 min), full recovery is about 61 minutes. Without a query API (A3), reading all records one by one takes 5,000,000 / 80 = 62,500 s = 17.4 hours.
 
 The 30-second target does not apply during catch-up. New edits wait behind the backlog (oldest first).
 
@@ -368,7 +438,7 @@ The 30-second target does not apply during catch-up. New edits wait behind the b
 
 ## 12. Left out of this version
 
-Deletes and merges, Salesforce login screens, portal UI, a second region, load tests against real Salesforce, batch/composite APIs, multiple active workers, and history pruning.
+Deletes and merges, Salesforce login screens, portal UI, a second region, load tests against real Salesforce, batch/composite APIs, multiple active workers, history pruning, a periodic full drift check, the initial data load, and security beyond webhook signatures (see A13).
 
 ## 13. How to build it
 
@@ -397,4 +467,4 @@ Finish each step, pass its checks, then commit. One step is at least one commit;
 | 6 | Loop and repair rules (sections 7, 9) | Echo creates no outbox row; late sales edit is pushed back once | `Suppress echoes and repair overwritten values` |
 | 7 | Retries, backoff, limiter, breaker (10.1 to 10.4) | Calls never exceed the configured cap; fake CRM down opens the breaker and no row goes `dead`; bringing it up closes the breaker with no manual step; restart keeps rows and breaker state | `Handle failures, rate limit and outages` |
 | 8 | Catch-up (10.6) | A sales edit made during an outage with no webhook survives the drain | `Reconcile missed edits before draining` |
-| 9 | Metrics (section 11) and a one-command demo | `npm install` then `npm run demo` shows duplicate, out-of-order, loop and outage | `Add metrics and demo` |
+| 9 | Metrics (section 11) and a one-command demo | `npm install` then `npm run demo` shows duplicate, out-of-order, loop and outage; a load test measures webhook time and confirms 200/s | `Add metrics and demo` |
