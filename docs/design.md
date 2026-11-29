@@ -1,6 +1,6 @@
 # Two-way sync: Tequity portal and Salesforce
 
-Status: draft v2. Audience: the engineer building this. The source brief is `Round1-Problem Statement.html`.
+Status: draft v3. Audience: the engineer building this. The source brief is `Round1-Problem Statement.html`.
 
 ## The problem
 
@@ -89,9 +89,9 @@ erDiagram
 |---|---|---|
 | `customer` | `id` uuid PK, `sf_id` unique null, `name`, `status`, `owner`, `version`, `created_at`, `created_by`, `updated_at`, `updated_by` | Current values and last edit. |
 | `contact` | `id` uuid PK, `sf_id` unique null, `customer_id` FK, `full_name`, `phone`, `email`, `city`, `owner`, `version`, `created_at`, `created_by`, `updated_at`, `updated_by` | Current values and last edit. |
-| `field_state` | PK (`record_id`, `field`); `changed_at`, `changed_by`, `source`, `record_version`, `sf_value`, `sf_seen_at` | Why the current value won, and what we believe Salesforce holds. |
+| `field_state` | PK (`record_id`, `field`); `changed_at`, `changed_by`, `source`, `event_id`, `record_version`, `sf_value`, `sf_seen_at` | Why the current value won, and what we believe Salesforce holds. |
 | `record_version` | `id` PK, `record_id`, `version_no`, `source`, `changed_by`, `changed_at`, `received_at`, `event_id` null; unique (`record_id`, `version_no`) | One row per change: who, when, from where. Append only. |
-| `field_history` | `id`, `version_id` FK, `field`, `previous_value`, `new_value`, `applied` | What that change did to each field. Append only. Losing edits are stored too (`applied = false`). |
+| `field_history` | `id`, `version_id` FK, `field`, `previous_value`, `new_value`, `changed_at`, `applied` | What that change did to each field. Append only. Losing edits are stored too (`applied = false`). |
 | `webhook_inbox` | `event_id` PK, `payload`, `received_at`, `result` | Duplicate detection and audit. |
 | `outbox` | `id`, `record_id`, `fields[]`, `status`, `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, `sent_at` | Pending and sent calls to Salesforce. |
 | `send_lease` | `record_id` PK, `token`, `locked_until` | At most one call in flight per record. |
@@ -155,15 +155,15 @@ Delivery is **at least once**. Repeating an update with the same values is harml
 
 ## 7. Which edit is current
 
-**Rule: last writer wins, per field**, ordered by `changed_at`.
+**Rule: last writer wins, per field**, ordered by `changed_at` (the edit time), **never by arrival time**.
 
 - Webhook: `changed_at` = `occurredAt`.
 - Portal save: `changed_at` = our server time (A4).
-- Exact tie across sides: Salesforce wins. The choice is arbitrary but always the same.
+- Exact tie across sides: Salesforce wins. Tie within one side: the higher `event_id` wins. Both choices are arbitrary but always the same.
 
 ```text
 for each field in the incoming change:
-    wins = (changed_at, source_rank) > (state.changed_at, state.source_rank)
+    wins = (changed_at, source_rank, event_id) > (state.changed_at, state.source_rank, state.event_id)
     write field_history(applied = wins)           # always, under this change's record_version
     if wins: update current value and field_state
     if source is salesforce and changed_at > state.sf_seen_at:
@@ -212,6 +212,25 @@ Release deletes the row `WHERE record_id = $1 AND token = $2`. When taking over 
 **Database safety.** `lock_timeout` 3 s, `statement_timeout` 5 s. Retry a transaction up to 3 times on deadlock or serialization errors. A transaction updates one record; a parent placeholder is inserted before the child is locked.
 
 **Ambiguous timeout.** A timed-out call may still be applied by Salesforce, possibly after a newer one. Catch-up detects this: if the last modifier is our integration user and the value is one we sent earlier, it is not a sales edit. Record it as `sf_value` and send the current value again.
+
+### 7.2 Timestamp rules (`occurredAt`)
+
+The latest edit time decides what is shown, so timestamps must be handled strictly.
+
+| Case | Rule |
+|---|---|
+| Format | ISO 8601 with a time zone. Store as `timestamptz` in UTC, millisecond precision. Never compare as text or local time. |
+| Missing or unreadable | `400`, alert. Never substitute the arrival time. |
+| Webhook arrives late | Compare its `occurredAt`. If older, it goes to history only. |
+| `occurredAt` ahead of our receive time by up to 5 s | Normal clock drift; use as is. |
+| Ahead by more than 5 s | Use our receive time for ordering, keep the original in the inbox payload, alert. A bad clock must not block a field for hours. |
+| Very old `occurredAt` (after an outage) | Accept. Age alone is never a reason to reject. (The 5-minute signature check uses the send time `X-Timestamp`, not `occurredAt`.) |
+| Portal save time | Database `clock_timestamp()` taken **after** the row lock. `now()` is the transaction start, so a save that waited for the lock would look older. |
+| Portal save over a value with a later time | The user saw that value and replaced it, so set `changed_at = max(clock_timestamp(), state.changed_at + 1 ms)` per field. Otherwise a Salesforce clock slightly ahead would make the newer save lose. |
+
+For a portal save the clamp in the last row is per field: each `field_state` and its history use that field's time, and `record_version.changed_at` is the latest of them.
+
+**Check to keep true:** for every field, the current value equals the history row with the highest `(changed_at, source_rank, event_id)`. Test this with webhooks delivered in random order: every order must end in the same values.
 
 ## 8. Duplicates and out-of-order webhooks
 
@@ -371,7 +390,7 @@ Finish each step, pass its checks, then commit. One step is at least one commit;
 | Step | Build | Done when | Commit message |
 |---|---|---|---|
 | 1 | Migrations for section 4, including history permissions | Fresh database migrates with one command | `Add schema for records, versions, history, inbox, outbox` |
-| 2 | Merge rule (section 7) | Unit tests: newer wins, older is kept in history, different fields both survive, tie goes to Salesforce | `Add per-field last-writer-wins merge` |
+| 2 | Merge rule (section 7) | Unit tests: random arrival order gives the same result; future and late timestamps follow 7.2; newer wins, older is kept in history, different fields both survive, tie goes to Salesforce | `Add per-field last-writer-wins merge` |
 | 3 | Webhook endpoint (section 5) | Bad signature is `401`; duplicate changes nothing; older event cannot overwrite; contact before customer works; concurrent copies of one event apply once | `Accept signed webhooks idempotently` |
 | 4 | Portal save (section 6) | Record, version and outbox row commit or roll back together; history endpoint shows who changed what and when; of two simultaneous same-field saves, one gets `409` | `Save portal edits with a transactional outbox` |
 | 5 | Sync worker (section 6) | Create gets an `sf_id`; a retried create makes one record; two workers never send one record at once; an edit during a call is sent afterwards | `Send outbox rows to Salesforce` |
