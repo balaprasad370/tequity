@@ -1,6 +1,6 @@
 # Two-way sync: Tequity portal and Salesforce
 
-Status: draft v1. Audience: the engineer building this. The source brief is `Round1-Problem Statement.html`.
+Status: draft v2. Audience: the engineer building this. The source brief is `Round1-Problem Statement.html`.
 
 ## The problem
 
@@ -33,6 +33,7 @@ Fields in scope: customer `name`, `status`, `owner`; contact `full_name`, `phone
 | A9 | How is a create made safe to retry? | A unique external-ID field `Portal_Id__c` in Salesforce, used to upsert. | This touches Salesforce config. Without it, search before retrying a timed-out create. |
 | A10 | What does the second portal user see on a same-field clash? | Their save is rejected and the newer value shown. Only accepted values go to Salesforce. | Silent last-write-wins: simpler, but the user never learns they overwrote someone. |
 | A11 | How do `owner` users map between systems? | A static mapping table. | An unmapped owner blocks that record's sync; we would need user sync. |
+| A12 | Is there a daily API limit besides 100/s? | None that a 216,000-call drain would hit. | The drain stalls until the allowance resets; we would need batch APIs. |
 
 ## 2. Systems and boundaries
 
@@ -64,7 +65,7 @@ flowchart LR
 | 2 | Accept webhooks safely (signature, duplicate, order) | First path that feeds the rule. |
 | 3 | Never lose an outbound call (outbox + worker) | Survives crashes and restarts. |
 | 4 | Stop loops | Both directions exist now, so loops become possible. |
-| 5 | Retries, rate limit, 6-hour outage | Hardens the outbound path. |
+| 5 | Retries, backoff, rate limit, circuit breaker | Hardens the outbound path. |
 | 6 | Catch up on missed Salesforce edits | Needs 1 to 5. |
 | 7 | Metrics and alerts | Watches the finished system. |
 
@@ -212,31 +213,80 @@ An echo never creates a record. (Catch-up may queue a repair for our own late wr
 
 ## 10. Failures and the 6-hour outage
 
-### Error handling
+### 10.1 Which failures to retry
 
-| What fails | What we do |
-|---|---|
-| Database down or transaction fails | Roll back. Portal user sees an error; webhook gets `5xx`. Nothing is half-saved. |
-| Salesforce timeout or `5xx` | Retry with backoff 1, 2, 4, 8 s ... capped at 5 min, with jitter. |
-| `429` (slow down) | Pause all sends for `Retry-After`, then resume at half rate and ramp up. Does not count as a failed attempt. |
-| `401` | Refresh the token. If still failing, pause sending and alert. |
-| Other `4xx` (bad data) | Mark `dead`, record the error, alert. A person fixes and requeues. |
-| Worker crashes mid-call | Lease expires, the row is retried (safe, see section 6). |
+| Failure | Action | Counts toward `dead` | Counts toward breaker |
+|---|---|---|---|
+| Timeout, connection error, `5xx` | Retry with backoff | Yes, only while breaker is closed | Yes |
+| `429` or request-limit error (Salesforce may use `403`) | Pause all sends, slow down | No | No |
+| Record lock error (`UNABLE_TO_LOCK_ROW`, may arrive as `400`) | Retry with backoff | Yes | No |
+| `401` | Refresh token, retry once; if still failing, pause all sends and alert | No | No |
+| Other `4xx` (bad data, record not found) | Mark `dead`, store the error, alert | At once | No |
+| Database down or transaction fails | Roll back. Portal user sees an error; webhook gets `5xx` | n/a | No |
+| Worker crashes mid-call | Lease expires, record is claimed again | No | No |
 
-**Circuit breaker:** after 10 consecutive timeouts or `5xx`, stop sending and probe once every 30 s. While open, rows stay `pending` and attempts are not counted, so an outage never turns them `dead`.
+Check the exact error codes against the client's Salesforce documentation.
 
-**Rate limit:** one token bucket in the worker at **80 requests/s**, shared by sends, retries, probes and catch-up queries. Run one active worker. Adding workers requires a shared limiter first.
+### 10.2 Backoff
 
-### During the outage
+Exponential backoff with **full jitter**, so failed rows do not all return at the same moment:
+
+```text
+delay = random(0, min(300 s, 1 s x 2^(attempt - 1)))
+ceilings: 1, 2, 4, 8, 16, 32, 64, 128, 256, 300 s
+```
+
+- `attempts` and `next_attempt_at` are stored in the outbox, so a restart keeps the schedule.
+- After **10 counted attempts** the rows become `dead`. A person can requeue them.
+- A record in backoff blocks only itself. A newer edit to it waits and is merged into the same retry.
+- Retries use at most 20% of the send rate while new rows are waiting.
+- Database transaction retries are separate: 3 tries, 50 to 500 ms apart.
+
+### 10.3 Rate limit
+
+One token bucket in the worker: refill **80/s**, capacity **20**, so no one-second window exceeds 100. Sends, retries, probes and catch-up queries all use it. It starts empty after a restart.
+
+On `429`: wait for `Retry-After` (5 s if absent), halve the rate, then add 5/s every 10 s without another `429`, up to 80/s.
+
+### 10.4 Circuit breaker
+
+```mermaid
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failures cross threshold
+  Open --> CatchUp: 3 probes in a row succeed
+  CatchUp --> Open: query fails
+  CatchUp --> Ramp: missed edits applied
+  Ramp --> Open: error rate 10% or more
+  Ramp --> Closed: stable at full rate
+```
+
+| State | Sends | What happens |
+|---|---|---|
+| `closed` | Yes, up to 80/s | Normal. |
+| `open` | No | Rows stay `pending`; attempts are not counted. Probe every 30 s (with jitter). |
+| `catch_up` | No | Pull the edits missed from Salesforce (10.6). |
+| `ramp` | Yes, 10, 20, then 40/s, 30 s each | Then 80/s and `closed`. |
+
+- **Opens when:** 10 consecutive counted failures, **or** at least 50% of calls fail over 30 s with at least 20 calls. The second catches a half-working Salesforce.
+- **Quiet hours:** if there has been no call for 60 s, send a heartbeat read. 3 failed heartbeats also open the breaker.
+- **Detecting recovery:** automatic, no manual step. The probe is a cheap authenticated read. After one success, probe twice more, 10 s apart; any failure restarts the count. This stops flapping.
+- **A read can succeed while writes fail.** `ramp` covers that: it reopens if writes fail.
+- A webhook arriving while `open` triggers a probe early (at most one every 10 s).
+- **State is saved in `sync_state`.** A restart during an outage stays `open`; a restart in `catch_up` resumes from the saved cursor; a restart in `ramp` begins again at 10/s.
+- Rows that failed just before the breaker opened get `next_attempt_at = now()` when it recovers.
+
+### 10.5 During the outage
 
 Portal users keep working. Every edit is committed with its outbox row in Postgres, so it survives restarts. Nothing is held only in memory.
 
-### Recovery, in this order
+### 10.6 Recovery, in this order
 
-1. **Catch up first.** Query Salesforce for records modified since the watermark (outage start, minus 5 min overlap). For each field whose value differs from `sf_value`, apply it through the section 7 rule with `source = reconcile`.
-2. **Then drain** the outbox, oldest first. Fields that Salesforce won in step 1 now match `sf_value` and are skipped.
+1. **Detect.** The probe succeeds 3 times and the breaker enters `catch_up`.
+2. **Catch up first.** Query Salesforce for records modified since the watermark minus 5 minutes. The watermark is the start time of the last successful catch-up, so it covers the whole outage. For each field whose value differs from `sf_value`, apply it through the section 7 rule with `source = reconcile` (except our own late writes, 7.1). Save the cursor after each page.
+3. **Then drain** the outbox, oldest first, through `ramp`. Fields that Salesforce won in step 2 now match `sf_value` and are skipped.
 
-Draining first would overwrite newer sales edits whose webhooks we never received. The same catch-up also runs every 15 minutes to repair silently lost webhooks.
+Draining first would overwrite newer sales edits whose webhooks we never received. The same catch-up also runs every 15 minutes while `closed`, to repair silently lost webhooks.
 
 **Limit of catch-up:** it sees only the latest value and the record's last-modified time and user, not each field's. Intermediate edits are missing from our history, and a field may be judged newer than it was. If Salesforce field history is available, use it (open question).
 
@@ -245,15 +295,22 @@ Draining first would overwrite newer sales edits whose webhooks we never receive
 Worst case: portal stays at peak (10 edits/s) for all 6 hours, with no merging of edits.
 
 ```text
-backlog            = 10 edits/s x 21,600 s           = 216,000 calls
-net drain rate     = 80 calls/s - 10 new edits/s     = 70 calls/s
-drain time         = 216,000 / 70                    = 3,086 s  = 51.4 min
-if no new edits    = 216,000 / 80                    = 2,700 s  = 45 min
+backlog            = 10 edits/s x 21,600 s             = 216,000 calls
 
-catch-up queries   = 216,000 changed records / 2,000 = 108 calls = 1.4 s of rate budget
+ramp (10 new edits/s keep arriving)
+  30 s at 10/s     removes (10 - 10) x 30              = 0
+  30 s at 20/s     removes (20 - 10) x 30              = 300
+  30 s at 40/s     removes (40 - 10) x 30              = 900
+full rate          (216,000 - 1,200) / (80 - 10)       = 3,069 s
+drain time         = 90 + 3,069                        = 3,159 s  = 52.6 min
+
+if no new edits    = 90 + (216,000 - 2,100) / 80       = 2,764 s  = 46.1 min
+
+detection          = up to about 30 s + 2 x 10 s       = about 50 s
+catch-up queries   = 216,000 changed records / 2,000   = 108 calls
 ```
 
-Merging edits per record only shortens the drain. The 1.4 s is API budget, not database processing time. Without a query API (A3), reading all records one by one takes 5,000,000 / 80 = 62,500 s = 17.4 hours.
+Merging edits per record only shortens the drain. The 108 query calls are small against the rate limit; the time to apply 216,000 changed records is not estimated here and should be measured. Detection adds under a minute. Without a query API (A3), reading all records one by one takes 5,000,000 / 80 = 62,500 s = 17.4 hours.
 
 The 30-second target does not apply during catch-up. New edits wait behind the backlog (oldest first).
 
@@ -290,10 +347,10 @@ Finish each step, pass its checks, then commit. One step is at least one commit;
 |---|---|---|---|
 | 1 | Migrations for section 4 | Fresh database migrates with one command | `Add schema for records, field state, history, inbox, outbox` |
 | 2 | Merge rule (section 7) | Unit tests: newer wins, older is kept in history, different fields both survive, tie goes to Salesforce | `Add per-field last-writer-wins merge` |
-| 3 | Webhook endpoint (section 5) | Bad signature is `401`; duplicate changes nothing; older event cannot overwrite; contact before customer works | `Accept signed webhooks idempotently` |
-| 4 | Portal save (section 6) | Record and outbox row commit or roll back together; same-field clash is `409` | `Save portal edits with a transactional outbox` |
-| 5 | Sync worker (section 6) | Create gets an `sf_id`; a retried create makes one record | `Send outbox rows to Salesforce` |
+| 3 | Webhook endpoint (section 5) | Bad signature is `401`; duplicate changes nothing; older event cannot overwrite; contact before customer works; concurrent copies of one event apply once | `Accept signed webhooks idempotently` |
+| 4 | Portal save (section 6) | Record and outbox row commit or roll back together; of two simultaneous same-field saves, one gets `409` | `Save portal edits with a transactional outbox` |
+| 5 | Sync worker (section 6) | Create gets an `sf_id`; a retried create makes one record; two workers never send one record at once; an edit during a call is sent afterwards | `Send outbox rows to Salesforce` |
 | 6 | Loop and repair rules (sections 7, 9) | Echo creates no outbox row; late sales edit is pushed back once | `Suppress echoes and repair overwritten values` |
-| 7 | Retries, limiter, breaker (section 10) | Calls never exceed the configured cap; pending rows survive a restart with the fake CRM down | `Handle failures, rate limit and outages` |
-| 8 | Catch-up (section 10) | A sales edit made during an outage with no webhook survives the drain | `Reconcile missed edits before draining` |
+| 7 | Retries, backoff, limiter, breaker (10.1 to 10.4) | Calls never exceed the configured cap; fake CRM down opens the breaker and no row goes `dead`; bringing it up closes the breaker with no manual step; restart keeps rows and breaker state | `Handle failures, rate limit and outages` |
+| 8 | Catch-up (10.6) | A sales edit made during an outage with no webhook survives the drain | `Reconcile missed edits before draining` |
 | 9 | Metrics (section 11) and a one-command demo | `npm install` then `npm run demo` shows duplicate, out-of-order, loop and outage | `Add metrics and demo` |
