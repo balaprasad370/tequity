@@ -125,3 +125,49 @@ If the database fails, the transaction rolls back (inbox row included) and we re
 6. On success, in one transaction with the record locked: set `sf_value` to what was sent and `sf_seen_at = now()`, save `sf_id`, mark `done`. If the value changed while the call was in flight, add a new outbox row.
 
 Delivery is **at least once**. Repeating an update with the same values is harmless, and upsert makes a repeated create harmless.
+
+## 7. Which edit is current
+
+**Rule: last writer wins, per field**, ordered by `changed_at`.
+
+- Webhook: `changed_at` = `occurredAt`.
+- Portal save: `changed_at` = our server time (A4).
+- Exact tie across sides: Salesforce wins. The choice is arbitrary but always the same.
+
+```text
+for each field in the incoming change:
+    wins = (changed_at, source_rank) > (state.changed_at, state.source_rank)
+    write field_history(applied = wins)           # always
+    if wins: update current value and field_state
+    if source is salesforce and changed_at > state.sf_seen_at:
+        state.sf_value, state.sf_seen_at = value, changed_at
+```
+
+Because only the changed fields are touched, edits to different fields both survive. Row locking makes two simultaneous writes to one record run one after the other.
+
+**Two portal users, same field (A10).** The form sends the `version` it loaded. If a field being saved has `record_version` greater than that, return `409` with the current value and who set it. Changes to other fields do not clash.
+
+**Repair rule (keeps both sides equal).** After applying a human Salesforce edit, if `current value != sf_value`, add an outbox row. Example: finance edits city at 10:00, sales edits it at 10:01, our push lands at 10:02, and the 10:01 webhook arrives at 10:03. The sales value wins here (newer), but Salesforce now holds the older finance value, so we push the winner back.
+
+## 8. Duplicates and out-of-order webhooks
+
+**Duplicate:** same `eventId` hits the inbox primary key. Return `200`, change nothing.
+
+**Older event after a newer one:** compare per field. The older value loses and goes to history with `applied = false`. If it changes a field the newer event did not touch, that field is applied.
+
+| Arrival | `occurredAt` | Change | Result |
+|---|---|---|---|
+| 1st | 11:05 | phone = B | phone = B |
+| 2nd | 11:00 | phone = A, city = Pune | phone stays B (A kept in history), city = Pune |
+
+**If a webhook carries the full record (A2):** a field counts as changed only if it differs from `sf_value` **and** the event is newer than `sf_seen_at`. Otherwise an unchanged old value could overwrite a newer portal edit. This diff cannot see a field that changed and changed back between two events.
+
+## 9. Stopping loops
+
+1. **Only a difference creates a call.** The worker never sends a value that equals `sf_value`.
+2. **Echoes are recognised.** When `changedBy` is our integration user (A6), the webhook only updates `sf_value` / `sf_seen_at`. It never changes current values and **never creates an outbox row**.
+3. **Human webhooks create at most one repair call each**, and duplicates are already dropped.
+
+Rule 2 also covers Salesforce reformatting a value (for example a phone number): the echo differs from our value, but cannot trigger another push. Log these mismatches.
+
+An echo never creates a record. A new record's echo is matched by `Portal_Id__c`, which we add to the webhook payload as `externalId`. If it cannot be matched, it is ignored.
