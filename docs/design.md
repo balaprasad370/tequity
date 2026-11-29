@@ -67,3 +67,61 @@ flowchart LR
 | 5 | Retries, rate limit, 6-hour outage | Hardens the outbound path. |
 | 6 | Catch up on missed Salesforce edits | Needs 1 to 5. |
 | 7 | Metrics and alerts | Watches the finished system. |
+
+## 4. Data we store
+
+```mermaid
+erDiagram
+  CUSTOMER ||--o{ CONTACT : has
+  CUSTOMER ||--o{ FIELD_STATE : "per field"
+  CONTACT  ||--o{ FIELD_STATE : "per field"
+  CUSTOMER ||--o{ FIELD_HISTORY : logs
+  CONTACT  ||--o{ FIELD_HISTORY : logs
+  CUSTOMER ||--o{ OUTBOX : "pending push"
+  CONTACT  ||--o{ OUTBOX : "pending push"
+```
+
+| Table | Key columns | Purpose |
+|---|---|---|
+| `customer` | `id` uuid PK, `sf_id` unique null, `name`, `status`, `owner`, `version` | Current values. |
+| `contact` | `id` uuid PK, `sf_id` unique null, `customer_id` FK, `full_name`, `phone`, `email`, `city`, `owner`, `version` | Current values. |
+| `field_state` | PK (`record_id`, `field`); `changed_at`, `changed_by`, `source`, `record_version`, `sf_value`, `sf_seen_at` | Why the current value won, and what we believe Salesforce holds. |
+| `field_history` | `id`, `record_id`, `field`, `old_value`, `new_value`, `changed_by`, `changed_at`, `received_at`, `source`, `applied` | Append only. Losing edits are stored too (`applied = false`). |
+| `webhook_inbox` | `event_id` PK, `payload`, `received_at`, `result` | Duplicate detection and audit. |
+| `outbox` | `id`, `record_id`, `fields[]`, `status`, `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, `sent_at` | Pending and sent calls to Salesforce. |
+| `sync_state` | `key`, `value` | Circuit breaker state and catch-up watermark. |
+
+- `source` is `salesforce`, `portal` or `reconcile`. `status` is `pending`, `in_flight`, `done` or `dead`.
+- `record_id` is our uuid. `field_state`, `field_history` and `outbox` point at either record table, so they also carry `object_type`.
+- Our uuid exists before Salesforce knows the record; `sf_id` is filled in later.
+- A contact can arrive before its customer. Create a placeholder customer holding only `sf_id`, and fill it when its event arrives. For this reason non-key columns are nullable.
+- `outbox` stores **which fields** to send, not the values. The worker reads current values at send time, so a retry never sends a stale value.
+- Index `outbox (status, next_attempt_at)` and `field_history (record_id, changed_at)`.
+
+## 5. Inbound: webhook to database
+
+1. Verify `X-Signature` = HMAC-SHA256(secret, `X-Timestamp` + "." + raw body) with a constant-time compare. Reject timestamps older than 5 minutes. Accept two secrets during rotation.
+2. Validate the payload. Unknown fields are ignored and logged. An invalid payload gets `400` and an alert.
+3. Open **one transaction**:
+   1. `INSERT INTO webhook_inbox ... ON CONFLICT (event_id) DO NOTHING`. No row inserted means duplicate: stop, return `200`.
+   2. Find the record by `sf_id` (create it if new) and lock it with `SELECT ... FOR UPDATE`.
+   3. Apply the rule in section 7 to each changed field and write history.
+   4. If a field now differs from `sf_value`, add an outbox row (section 7, repair).
+4. Commit, then return `200`.
+
+If the database fails, the transaction rolls back (inbox row included) and we return `5xx`, so a retry is processed normally. At 10 events/s, doing this inside the request is enough; no message queue is needed.
+
+## 6. Outbound: portal edit to Salesforce
+
+**Save (API service), one transaction:** lock the record; check for a clash (section 7); update the record, `field_state` and `field_history`; insert an `outbox` row. If any step fails, nothing is saved and the user sees an error.
+
+**Send (sync worker):**
+
+1. Every second, claim due rows with `FOR UPDATE SKIP LOCKED`, set `in_flight` and `locked_until = now() + 60s`. A crashed worker's rows become claimable again after the lease.
+2. Only one call per record is in flight. Merge that record's pending rows into one call.
+3. Read current values. Send only fields where current value differs from `sf_value`. If none differ, mark `done` without calling.
+4. A contact waits until its customer has an `sf_id`.
+5. Call with a 10 s timeout. Creates use upsert on `Portal_Id__c` (A9).
+6. On success, in one transaction with the record locked: set `sf_value` to what was sent and `sf_seen_at = now()`, save `sf_id`, mark `done`. If the value changed while the call was in flight, add a new outbox row.
+
+Delivery is **at least once**. Repeating an update with the same values is harmless, and upsert makes a repeated create harmless.
