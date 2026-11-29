@@ -230,3 +230,32 @@ The 30-second target does not apply during catch-up. New edits wait behind the b
 ## 12. Left out of this version
 
 Deletes and merges, Salesforce login screens, portal UI, a second region, load tests against real Salesforce, batch/composite APIs, multiple active workers, and history pruning.
+
+## 13. How to build it
+
+Stack: TypeScript on Node.js 20+, Postgres. Salesforce is replaced by a **fake CRM** we write, which can be told to duplicate, reorder, return `429`/`5xx`, or go down. Code is optional in the brief, but follow this order if you build it.
+
+Suggested layout:
+
+```text
+src/api/         webhook and portal endpoints
+src/worker/      sender, rate limiter, breaker, catch-up
+src/core/        merge rule (pure functions, no I/O)
+src/db/          migrations and queries
+src/fake-crm/    fake Salesforce
+test/
+```
+
+Finish each step, pass its checks, then commit. One step is at least one commit; the message says what you decided.
+
+| Step | Build | Done when | Commit message |
+|---|---|---|---|
+| 1 | Migrations for section 4 | Fresh database migrates with one command | `Add schema for records, field state, history, inbox, outbox` |
+| 2 | Merge rule (section 7) | Unit tests: newer wins, older is kept in history, different fields both survive, tie goes to Salesforce | `Add per-field last-writer-wins merge` |
+| 3 | Webhook endpoint (section 5) | Bad signature is `401`; duplicate changes nothing; older event cannot overwrite; contact before customer works | `Accept signed webhooks idempotently` |
+| 4 | Portal save (section 6) | Record and outbox row commit or roll back together; same-field clash is `409` | `Save portal edits with a transactional outbox` |
+| 5 | Sync worker (section 6) | Create gets an `sf_id`; a retried create makes one record | `Send outbox rows to Salesforce` |
+| 6 | Loop and repair rules (sections 7, 9) | Echo creates no outbox row; late sales edit is pushed back once | `Suppress echoes and repair overwritten values` |
+| 7 | Retries, limiter, breaker (section 10) | Calls never exceed the configured cap; pending rows survive a restart with the fake CRM down | `Handle failures, rate limit and outages` |
+| 8 | Catch-up (section 10) | A sales edit made during an outage with no webhook survives the drain | `Reconcile missed edits before draining` |
+| 9 | Metrics (section 11) and a one-command demo | `npm install` then `npm run demo` shows duplicate, out-of-order, loop and outage | `Add metrics and demo` |
