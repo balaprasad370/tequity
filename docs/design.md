@@ -171,3 +171,62 @@ Because only the changed fields are touched, edits to different fields both surv
 Rule 2 also covers Salesforce reformatting a value (for example a phone number): the echo differs from our value, but cannot trigger another push. Log these mismatches.
 
 An echo never creates a record. A new record's echo is matched by `Portal_Id__c`, which we add to the webhook payload as `externalId`. If it cannot be matched, it is ignored.
+
+## 10. Failures and the 6-hour outage
+
+### Error handling
+
+| What fails | What we do |
+|---|---|
+| Database down or transaction fails | Roll back. Portal user sees an error; webhook gets `5xx`. Nothing is half-saved. |
+| Salesforce timeout or `5xx` | Retry with backoff 1, 2, 4, 8 s ... capped at 5 min, with jitter. |
+| `429` (slow down) | Pause all sends for `Retry-After`, then resume at half rate and ramp up. Does not count as a failed attempt. |
+| `401` | Refresh the token. If still failing, pause sending and alert. |
+| Other `4xx` (bad data) | Mark `dead`, record the error, alert. A person fixes and requeues. |
+| Worker crashes mid-call | Lease expires, the row is retried (safe, see section 6). |
+
+**Circuit breaker:** after 10 consecutive timeouts or `5xx`, stop sending and probe once every 30 s. While open, rows stay `pending` and attempts are not counted, so an outage never turns them `dead`.
+
+**Rate limit:** one token bucket in the worker at **80 requests/s**, shared by sends, retries, probes and catch-up queries. Run one active worker. Adding workers requires a shared limiter first.
+
+### During the outage
+
+Portal users keep working. Every edit is committed with its outbox row in Postgres, so it survives restarts. Nothing is held only in memory.
+
+### Recovery, in this order
+
+1. **Catch up first.** Query Salesforce for records modified since the watermark (outage start, minus 5 min overlap). For each field whose value differs from `sf_value`, apply it through the section 7 rule with `source = reconcile`.
+2. **Then drain** the outbox, oldest first. Fields that Salesforce won in step 1 now match `sf_value` and are skipped.
+
+Draining first would overwrite newer sales edits whose webhooks we never received. The same catch-up also runs every 15 minutes to repair silently lost webhooks.
+
+**Limit of catch-up:** it sees only the latest value and the record's last-modified time and user, not each field's. Intermediate edits are missing from our history, and a field may be judged newer than it was. If Salesforce field history is available, use it (open question).
+
+### Arithmetic
+
+Worst case: portal stays at peak (10 edits/s) for all 6 hours, with no merging of edits.
+
+```text
+backlog            = 10 edits/s x 21,600 s           = 216,000 calls
+net drain rate     = 80 calls/s - 10 new edits/s     = 70 calls/s
+drain time         = 216,000 / 70                    = 3,086 s  = 51.4 min
+if no new edits    = 216,000 / 80                    = 2,700 s  = 45 min
+
+catch-up queries   = 216,000 changed records / 2,000 = 108 calls = 1.4 s of rate budget
+```
+
+Merging edits per record only shortens the drain. The 1.4 s is API budget, not database processing time. Without a query API (A3), reading all records one by one takes 5,000,000 / 80 = 62,500 s = 17.4 hours.
+
+The 30-second target does not apply during catch-up. New edits wait behind the backlog (oldest first).
+
+## 11. Three numbers to watch
+
+| Metric | Call someone when |
+|---|---|
+| Age of the oldest `pending` outbox row | over 5 min while the breaker is closed, or breaker open over 15 min |
+| Webhook lag (`commit time - occurredAt`), p99 | over 30 s for 5 min |
+| Count of `dead` outbox rows | above 0 |
+
+## 12. Left out of this version
+
+Deletes and merges, Salesforce login screens, portal UI, a second region, load tests against real Salesforce, batch/composite APIs, multiple active workers, and history pruning.
